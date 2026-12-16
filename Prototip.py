@@ -287,9 +287,10 @@ def build_roof(mesh, poly, z0, P):
     bottom_cap(rim)
 
 
-def build_model(plan, stairs, roofs, P, ground=None):
+def build_model(plan, stairs, roofs, P, ground=None, inner=None):
     m = Mesh()
     notes = []
+    plan = list(plan) + list(inner or [])      # iç duvarlar dış duvarlarla aynı kat yüksekliğinde
     gt = P.get("ground_t", 0.0)
     ground = list(ground or [])
     pad = P.get("ground_pad", 0.0)
@@ -541,7 +542,8 @@ DXF_UNIT_NAME = {1: "inç", 2: "fit", 4: "mm", 5: "cm", 6: "m", 10: "yarda", 14:
 DXF_SKIP_NAME = {"INSERT": "blok (INSERT)", "SPLINE": "spline", "ELLIPSE": "elips",
                  "HATCH": "tarama (HATCH)", "SOLID": "SOLID", "3DFACE": "3DFACE"}
 # Katman adından otomatik eşleştirme önerisi (ilk eşleşen kazanır)
-LAYER_HINTS = (("stair", ("merdiven", "stair", "basamak")),
+LAYER_HINTS = (("inner", ("ic duvar", "icduvar", "inner", "partition", "bolme", "room")),
+               ("stair", ("merdiven", "stair", "basamak")),
                ("roof", ("cati", "roof", "mahya")),
                ("plan", ("duvar", "wall", "plan", "bina", "building", "footprint",
                          "outline", "dis hat")),
@@ -1095,16 +1097,112 @@ def _poly_sig(p):
     return (round(abs(a) / 2.0, 0), round(c[0], 0), round(c[1], 0))
 
 
-def dxf_collect(data, mapping, factor, tol_cm=1.0, to_origin=True, close_ends=True):
-    """mapping: DXF katman adı -> 'plan' | 'stair' | 'roof' | 'ground'.
+def point_in_poly(pt, poly):
+    x, y = pt
+    ins = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i - 1]
+        x2, y2 = poly[i]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            ins = not ins
+    return ins
+
+
+def inner_walls(segments, thickness, plan_polys, tol):
+    """Tek çizgi (merkez hattı) duvarlardan kalınlıklı iç duvar dikdörtgenleri üretir.
+    - Üst üste/aynı doğrultudaki çizgiler (iki odanın ortak duvarı iki kez çizilmiş olabilir) tek çizgiye indirilir.
+    - Boşluklar (kapı) korunur; tol'dan küçük boşluklar birleştirilir.
+    - Uçlar thickness/2 uzatılır (L/T köşeler dolsun), sonra dış duvar (Kat Planı) içinde kalan kısımlar kesilir.
+    -> [dikdörtgen çokgenler]"""
+    h = thickness / 2.0
+    items = []                                   # (theta, c, t0, t1)
+    for (x0, y0), (x1, y1) in segments:
+        dx, dy = x1 - x0, y1 - y0
+        if math.hypot(dx, dy) < 1e-6:
+            continue
+        if dx < -1e-12 or (abs(dx) <= 1e-12 and dy < 0):
+            x0, y0, x1, y1, dx, dy = x1, y1, x0, y0, -dx, -dy
+        th = math.atan2(dy, dx)
+        if th > math.pi - 1e-9:
+            th = 0.0
+        ct, st = math.cos(th), math.sin(th)
+        items.append((th, -x0 * st + y0 * ct, x0 * ct + y0 * st, x1 * ct + y1 * st))
+    items.sort()
+    merged = []                                  # (theta, c, t0, t1)
+    i = 0
+    while i < len(items):                        # önce açıya göre grupla
+        j = i + 1
+        while j < len(items) and items[j][0] - items[j - 1][0] <= 0.01:
+            j += 1
+        grp = sorted(items[i:j], key=lambda it: it[1])
+        a = 0
+        while a < len(grp):                      # sonra doğrultuya dik uzaklığa göre kümele
+            b = a + 1
+            while b < len(grp) and grp[b][1] - grp[b - 1][1] <= tol:
+                b += 1
+            cl = grp[a:b]
+            th = sum(it[0] for it in cl) / len(cl)
+            c = sum(it[1] for it in cl) / len(cl)
+            ivs = sorted((min(it[2], it[3]), max(it[2], it[3])) for it in cl)
+            cur = list(ivs[0])
+            for lo, hi in ivs[1:]:
+                if lo <= cur[1] + tol:
+                    cur[1] = max(cur[1], hi)
+                else:
+                    merged.append((th, c, cur[0], cur[1]))
+                    cur = [lo, hi]
+            merged.append((th, c, cur[0], cur[1]))
+            a = b
+        i = j
+
+    edges = [(poly[k - 1], poly[k]) for poly in plan_polys for k in range(len(poly))]
+    out = []
+    for th, c, t0, t1 in merged:
+        ct, st = math.cos(th), math.sin(th)
+        t0 -= h
+        t1 += h
+        A = (t0 * ct - c * st, t0 * st + c * ct)
+        B = (t1 * ct - c * st, t1 * st + c * ct)
+        L = t1 - t0
+        ts = [0.0, 1.0]
+        for P, Q in edges:                       # dış duvar kenarlarıyla kesişimler
+            rx, ry = B[0] - A[0], B[1] - A[1]
+            sx, sy = Q[0] - P[0], Q[1] - P[1]
+            den = rx * sy - ry * sx
+            if abs(den) < 1e-12:
+                continue
+            t = ((P[0] - A[0]) * sy - (P[1] - A[1]) * sx) / den
+            u = ((P[0] - A[0]) * ry - (P[1] - A[1]) * rx) / den
+            if 0.0 < t < 1.0 and 0.0 <= u <= 1.0:
+                ts.append(t)
+        ts = sorted(set(ts))
+        for ta, tb in zip(ts, ts[1:]):
+            if (tb - ta) * L < max(1.0, thickness * 0.9):     # duvar kalınlığından kısa kırıntıları at
+                continue
+            mid = (A[0] + (ta + tb) / 2 * (B[0] - A[0]), A[1] + (ta + tb) / 2 * (B[1] - A[1]))
+            if any(point_in_poly(mid, pp) for pp in plan_polys):
+                continue                         # dış duvarın içinde -> zaten duvar var
+            p0 = (A[0] + ta * (B[0] - A[0]), A[1] + ta * (B[1] - A[1]))
+            p1 = (A[0] + tb * (B[0] - A[0]), A[1] + tb * (B[1] - A[1]))
+            nx, ny = -st * h, ct * h
+            out.append([(p0[0] - nx, p0[1] - ny), (p1[0] - nx, p1[1] - ny),
+                        (p1[0] + nx, p1[1] + ny), (p0[0] + nx, p0[1] + ny)])    # saat yönünün tersi (CCW)
+    return out
+
+
+def dxf_collect(data, mapping, factor, tol_cm=1.0, to_origin=True, close_ends=True, inner_t=10.0):
+    """mapping: DXF katman adı -> 'plan' | 'inner' | 'stair' | 'roof' | 'ground'.
     -> (sonuç {hedef: [çokgen, ...]}, bilgi {'left','bad','chained','offset'})"""
-    out = {"plan": [], "stair": [], "roof": [], "ground": []}
+    out = {"plan": [], "inner": [], "stair": [], "roof": [], "ground": []}
     info = {"left": 0, "bad": 0, "chained": {k: 0 for k in out}, "offset": (0.0, 0.0)}
 
     def sc(pts):
         return [(x * factor, y * factor) for x, y in pts]
 
     for target in out:
+        if target == "inner":
+            continue                      # tek çizgi duvarlar aşağıda, kat planından sonra işlenir
         closed, opens = [], []
         for name, tg in mapping.items():
             L = data.layers.get(name)
@@ -1125,6 +1223,17 @@ def dxf_collect(data, mapping, factor, tol_cm=1.0, to_origin=True, close_ends=Tr
                 out[target].append(p)
             else:
                 info["bad"] += 1
+    segs = []                              # İÇ DUVAR: açık/kapalı tüm çizgiler merkez hattı sayılır
+    for name, tg in mapping.items():
+        L = data.layers.get(name)
+        if L and tg == "inner":
+            for pc in [sc(p) for p in L.open]:
+                segs += [(pc[i], pc[i + 1]) for i in range(len(pc) - 1)]
+            for pc in [sc(p) for p in L.closed]:
+                segs += [(pc[i - 1], pc[i]) for i in range(len(pc))]
+    if segs:
+        out["inner"] = inner_walls(segs, max(inner_t, 1.0), out["plan"], max(tol_cm, 1e-6))
+        info["chained"]["inner"] = len(out["inner"])
     allpts = [q for polys in out.values() for p in polys for q in p]
     if to_origin and allpts:
         dx, dy = min(q[0] for q in allpts), min(q[1] for q in allpts)
@@ -1140,6 +1249,7 @@ def dxf_collect(data, mapping, factor, tol_cm=1.0, to_origin=True, close_ends=Tr
 
 LAYER_INFO = {
     "plan": ("Kat Planı", "#1f6feb", "#a9c4ee"),
+    "inner": ("İç Duvar", "#8250df", "#d0bfee"),
     "stair": ("Merdiven", "#1a9850", "#a9d9bb"),
     "roof": ("Çatı", "#d73027", "#efb5b0"),
     "ground": ("Zemin", "#8a6d3b", "#d9c9a8"),
@@ -1288,6 +1398,9 @@ class DxfImportDialog(tk.Toplevel):
         self.close_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="Tek yollu açık çizimin iki serbest ucunu düz çizgiyle kapat (U → dikdörtgen)",
                         variable=self.close_var).grid(row=5, column=0, columnspan=3, sticky="w")
+        ttk.Label(opt, text="İç duvar kalınlığı (cm):").grid(row=6, column=0, columnspan=2, sticky="w")
+        self.inner_var = tk.StringVar(value="10")
+        ttk.Entry(opt, textvariable=self.inner_var, width=6).grid(row=6, column=2, sticky="w", padx=6)
 
         # ---- alt: bilgi + düğmeler ----
         foot = ttk.Frame(body)
@@ -1383,10 +1496,15 @@ class DxfImportDialog(tk.Toplevel):
         except ValueError:
             messagebox.showwarning("Tolerans", "Birleştirme toleransı bir sayı olmalı.", parent=self)
             return
+        try:
+            inner_t = max(num(self.inner_var.get()), 1.0)
+        except ValueError:
+            messagebox.showwarning("İç duvar", "İç duvar kalınlığı bir sayı olmalı.", parent=self)
+            return
         (factor, label), _ = self.current_factor()
         self.result = {"mapping": mapped, "all": dict(self.map), "factor": factor, "unit": label,
                        "tol": tol, "origin": self.origin_var.get(), "replace": self.replace_var.get(),
-                       "close": self.close_var.get()}
+                       "close": self.close_var.get(), "inner_t": inner_t}
         self.destroy()
 
 
@@ -1772,7 +1890,8 @@ class App:
         res = dlg.result
         if not res:
             return
-        out, info = dxf_collect(data, res["mapping"], res["factor"], res["tol"], res["origin"], res.get("close", True))
+        out, info = dxf_collect(data, res["mapping"], res["factor"], res["tol"], res["origin"], res.get("close", True),
+                              res.get("inner_t", 10.0))
         targets = sorted(set(res["mapping"].values()), key=list(LAYER_INFO).index)
         if not any(out[k] for k in targets):
             msg = "Seçilen katmanlardan kapalı şekil üretilemedi; mevcut çizime dokunulmadı."
@@ -1930,7 +2049,7 @@ class App:
         try:
             if self.layers["plan"]:
                 mesh, _ = build_model(self.layers["plan"], self.layers["stair"], self.layers["roof"],
-                                      self.get_params(), self.layers["ground"])
+                                      self.get_params(), self.layers["ground"], self.layers["inner"])
                 self.pv = prepare_preview(mesh)
         except Exception:
             pass  # yazım sırasında geçersiz parametre olabilir; eski görüntü kalmasın
@@ -1971,7 +2090,7 @@ class App:
             return
         try:
             mesh, notes = build_model(self.layers["plan"], self.layers["stair"], self.layers["roof"], P,
-                                      self.layers["ground"])
+                                      self.layers["ground"], self.layers["inner"])
         except Exception as ex:
             messagebox.showerror("Hata", "Model üretilemedi:\n%s" % ex)
             return
