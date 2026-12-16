@@ -5,6 +5,8 @@ KROKİDEN 3B BİNA ÜRETİCİ
 ------------------------
 - Ek kütüphane gerekmez (sadece Python + tkinter).
 - Katmanlar: Kat Planı / Merdiven / Çatı  (üst üste çizilir)
+- DXF içe aktarma: DXF katmanları listelenir, kullanıcı her birini bu katmanlardan
+  biriyle eşleştirir (ASCII DXF; LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC)
 - Ölçüler santimetre (cm) cinsindendir. Çıktı: .glb (önerilen) veya .obj
 
 Çalıştırma:   python kroki_3b_bina.py
@@ -134,6 +136,7 @@ COLORS = {
     "Doseme": (0.60, 0.60, 0.62),
     "Merdiven": (0.72, 0.66, 0.55),
     "Cati": (0.62, 0.25, 0.20),
+    "Zemin": (0.36, 0.50, 0.30),
 }
 
 
@@ -284,9 +287,25 @@ def build_roof(mesh, poly, z0, P):
     bottom_cap(rim)
 
 
-def build_model(plan, stairs, roofs, P):
+def build_model(plan, stairs, roofs, P, ground=None):
     m = Mesh()
     notes = []
+    gt = P.get("ground_t", 0.0)
+    ground = list(ground or [])
+    pad = P.get("ground_pad", 0.0)
+    if not ground and pad > 0 and plan:          # Zemin katmanı boşsa: bina sınırının çevresinde z=0 düz zemin
+        xs = [p[0] for poly in plan for p in poly]
+        ys = [p[1] for poly in plan for p in poly]
+        ground = [[(min(xs) - pad, min(ys) - pad), (max(xs) + pad, min(ys) - pad),
+                   (max(xs) + pad, max(ys) + pad), (min(xs) - pad, max(ys) + pad)]]
+    for g in ground:                 # ZEMİN: her yerde z=0 düz; üst yüzü tam z=0'da, bina üstüne oturur
+        if gt > 1e-6:
+            extrude(m, g, -gt, 0.0, "Zemin", bottom=True, top=True)
+        else:
+            gp = ccw(g)
+            if len(gp) >= 3:
+                for i, j, k in triangulate(gp):
+                    m.tri("Zemin", (*gp[i], 0.0), (*gp[j], 0.0), (*gp[k], 0.0))
     N, H, S, B = P["kat"], P["kat_h"], P["doseme"], P["basman"]
     top = B + N * (H + S)
 
@@ -327,7 +346,7 @@ def build_model(plan, stairs, roofs, P):
 # =====================================================================
 
 PV_COLORS = {"Temel": "#8aa0b8", "Duvar": "#6fd3ff", "Doseme": "#ffd166",
-             "Merdiven": "#7dff9b", "Cati": "#ff7b72"}
+             "Merdiven": "#7dff9b", "Cati": "#ff7b72", "Zemin": "#6b8f5a"}
 PV_BG = (0x1b, 0x1f, 0x27)
 
 
@@ -404,7 +423,7 @@ def render_solid(pv, yaw, pitch, s, W, H):
         flat = []
         for p in P:
             flat += [W / 2 + p[0] * s, H / 2 - p[1] * s]
-        out.append((sum(p[2] for p in P) / 3, flat, fill, _hex((base[0] * 110, base[1] * 110, base[2] * 110))))
+        out.append((1e12 if mat == "Zemin" else sum(p[2] for p in P) / 3, flat, fill, _hex((base[0] * 110, base[1] * 110, base[2] * 110))))
     out.sort(key=lambda t: -t[0])
     return out
 
@@ -513,6 +532,609 @@ def write_glb(path, mesh):
 
 
 # =====================================================================
+#  DXF İÇE AKTARMA  (saf Python; ek kütüphane gerekmez)
+#  Desteklenen varlıklar: LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC  (ASCII DXF)
+# =====================================================================
+
+DXF_UNIT_CM = {1: 2.54, 2: 30.48, 4: 0.1, 5: 1.0, 6: 100.0, 10: 91.44, 14: 10.0}
+DXF_UNIT_NAME = {1: "inç", 2: "fit", 4: "mm", 5: "cm", 6: "m", 10: "yarda", 14: "dm"}
+DXF_SKIP_NAME = {"INSERT": "blok (INSERT)", "SPLINE": "spline", "ELLIPSE": "elips",
+                 "HATCH": "tarama (HATCH)", "SOLID": "SOLID", "3DFACE": "3DFACE"}
+# Katman adından otomatik eşleştirme önerisi (ilk eşleşen kazanır)
+LAYER_HINTS = (("stair", ("merdiven", "stair", "basamak")),
+               ("roof", ("cati", "roof", "mahya")),
+               ("plan", ("duvar", "wall", "plan", "bina", "building", "footprint",
+                         "outline", "dis hat")),
+               ("ground", ("zemin", "arsa", "parsel", "ground", "terrain", "topo")))
+
+
+def tr_norm(s):
+    """Küçük harf + Türkçe karakterleri sadeleştir (karşılaştırma için)."""
+    s = s.replace("İ", "i").replace("I", "ı").lower()
+    for a, b in zip("çğıöşü", "cgiosu"):
+        s = s.replace(a, b)
+    return s
+
+
+def suggest_target(layer_name):
+    n = tr_norm(layer_name)
+    for key, words in LAYER_HINTS:
+        if key == "ground" and ("kat" in n or "floor" in n):   # 'zemin kat' = bina katı, arazi değil
+            continue
+        if any(w in n for w in words):
+            return key
+    return None
+
+
+class DxfLayer:
+    def __init__(self, name):
+        self.name = name
+        self.closed = []   # kapalı şekiller: [(x, y), ...]
+        self.open = []     # açık parçalar (LINE, açık polyline, yay): [(x, y), ...]
+
+
+class DxfData:
+    def __init__(self, path=""):
+        self.path = path
+        self.layers = {}     # katman adı -> DxfLayer
+        self.insunits = 0    # $INSUNITS (0 = tanımsız)
+        self.skipped = {}    # desteklenmeyen varlık türü -> adet
+
+    def layer(self, name):
+        if name not in self.layers:
+            self.layers[name] = DxfLayer(name)
+        return self.layers[name]
+
+
+def _dxf_text(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:18] == b"AutoCAD Binary DXF":
+        raise ValueError("Bu DXF ikili (binary) biçimde. CAD programında 'Farklı Kaydet' ile "
+                         "ASCII DXF olarak kaydedip tekrar deneyin.")
+    if raw[:2] == b"AC" and raw[2:6].isdigit():
+        raise ValueError("Bu bir DWG dosyası. DWG'yi CAD programında DXF olarak kaydedip "
+                         "(ASCII DXF) tekrar deneyin.")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1254", errors="replace")   # eski DXF'lerde Türkçe kod sayfası
+
+
+def _dxf_pairs(text):
+    lines = text.splitlines()
+    for i in range(0, len(lines) - 1, 2):
+        try:
+            code = int(lines[i].strip())
+        except ValueError:
+            raise ValueError("DXF okunamadı: %d. satırda grup kodu bekleniyordu, '%s' bulundu."
+                             % (i + 1, lines[i][:30]))
+        yield code, lines[i + 1].strip()
+
+
+def _f(rec, code, default=0.0):
+    for c, v in rec[1:]:
+        if c == code:
+            try:
+                return float(v)
+            except ValueError:
+                return default
+    return default
+
+
+def _s(rec, code, default=""):
+    for c, v in rec[1:]:
+        if c == code:
+            return v
+    return default
+
+
+def _bulge_pts(p1, p2, b, step_deg=6.0):
+    """İki köşe arasındaki yay (bulge) için ara noktalar (uç noktalar hariç)."""
+    if abs(b) < 1e-9:
+        return []
+    theta = 4 * math.atan(b)
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    d = math.hypot(dx, dy)
+    if d < 1e-9:
+        return []
+    h = (d / 2) / math.tan(theta / 2)           # kirişin ortasından merkeze (işaretli)
+    cx = (p1[0] + p2[0]) / 2 + h * (-dy / d)
+    cy = (p1[1] + p2[1]) / 2 + h * (dx / d)
+    a0 = math.atan2(p1[1] - cy, p1[0] - cx)
+    n = max(2, int(math.ceil(abs(math.degrees(theta)) / step_deg)))
+    return [(cx + math.hypot(p1[0] - cx, p1[1] - cy) * math.cos(a0 + theta * k / n),
+             cy + math.hypot(p1[0] - cx, p1[1] - cy) * math.sin(a0 + theta * k / n))
+            for k in range(1, n)]
+
+
+def _poly_points(verts, closed):
+    pts, n = [], len(verts)
+    for i in range(n):
+        x, y, b = verts[i]
+        pts.append((x, y))
+        if b and (i < n - 1 or closed):
+            j = (i + 1) % n
+            pts.extend(_bulge_pts((x, y), (verts[j][0], verts[j][1]), b))
+    return pts
+
+
+def _add_shape(data, layer, pts, closed):
+    L = data.layer(layer)
+    if closed:
+        if len(pts) >= 3:
+            L.closed.append(pts)
+    elif len(pts) >= 2:
+        L.open.append(pts)
+
+
+def parse_dxf(path):
+    """ASCII DXF dosyasını okur -> DxfData (katman adı -> kapalı/açık şekiller)."""
+    data = DxfData(path)
+    header, ents = [], []
+    sec, rec, want_name = None, None, False
+    for code, value in _dxf_pairs(_dxf_text(path)):
+        if code == 0 and value == "SECTION":
+            sec, rec, want_name = "?", None, True
+        elif want_name and code == 2:
+            sec, want_name = value, False
+        elif code == 0 and value == "ENDSEC":
+            sec, rec = None, None
+        elif sec == "HEADER":
+            header.append((code, value))
+        elif sec == "ENTITIES":
+            if code == 0:
+                rec = [value]
+                ents.append(rec)
+            elif rec is not None:
+                rec.append((code, value))
+
+    for i, (c, v) in enumerate(header):
+        if c == 9 and v == "$INSUNITS" and i + 1 < len(header):
+            try:
+                data.insunits = int(float(header[i + 1][1]))
+            except ValueError:
+                pass
+
+    i = 0
+    while i < len(ents):
+        rec = ents[i]
+        i += 1
+        t = rec[0]
+        layer = _s(rec, 8, "0")
+        if t == "LINE":
+            _add_shape(data, layer, [(_f(rec, 10), _f(rec, 20)), (_f(rec, 11), _f(rec, 21))], False)
+        elif t == "LWPOLYLINE":
+            verts, flags = [], 0
+            for c, v in rec[1:]:
+                try:
+                    if c == 70:
+                        flags = int(float(v))
+                    elif c == 10:
+                        verts.append([float(v), 0.0, 0.0])
+                    elif c == 20 and verts:
+                        verts[-1][1] = float(v)
+                    elif c == 42 and verts:
+                        verts[-1][2] = float(v)
+                except ValueError:
+                    pass
+            closed = bool(flags & 1)
+            _add_shape(data, layer, _poly_points(verts, closed), closed)
+        elif t == "POLYLINE":
+            flags = int(_f(rec, 70))
+            verts = []
+            while i < len(ents) and ents[i][0] in ("VERTEX", "SEQEND"):
+                v = ents[i]
+                i += 1
+                if v[0] == "SEQEND":
+                    break
+                if int(_f(v, 70)) & 16:      # spline çerçeve kontrol noktası
+                    continue
+                verts.append([_f(v, 10), _f(v, 20), _f(v, 42)])
+            if flags & (16 | 64):            # 3B ağ (mesh) -> desteklenmiyor
+                data.skipped["POLYLINE (3B ağ)"] = data.skipped.get("POLYLINE (3B ağ)", 0) + 1
+                continue
+            closed = bool(flags & 1)
+            _add_shape(data, layer, _poly_points(verts, closed), closed)
+        elif t == "CIRCLE":
+            cx, cy, r = _f(rec, 10), _f(rec, 20), _f(rec, 40)
+            if r > 0:
+                _add_shape(data, layer, [(cx + r * math.cos(2 * math.pi * k / 48),
+                                          cy + r * math.sin(2 * math.pi * k / 48))
+                                         for k in range(48)], True)
+        elif t == "ARC":
+            cx, cy, r = _f(rec, 10), _f(rec, 20), _f(rec, 40)
+            a0, a1 = _f(rec, 50), _f(rec, 51)
+            sweep = (a1 - a0) % 360 or 360
+            n = max(2, int(math.ceil(sweep / 6.0)))
+            if r > 0:
+                _add_shape(data, layer, [(cx + r * math.cos(math.radians(a0 + sweep * k / n)),
+                                          cy + r * math.sin(math.radians(a0 + sweep * k / n)))
+                                         for k in range(n + 1)], False)
+        elif t in DXF_SKIP_NAME:
+            data.skipped[DXF_SKIP_NAME[t]] = data.skipped.get(DXF_SKIP_NAME[t], 0) + 1
+    return data
+
+
+def dxf_extent(data, names):
+    """Verilen katmanların sınır kutusu (ham DXF birimiyle): (x0, y0, x1, y1) veya None."""
+    xs, ys = [], []
+    for n in names:
+        L = data.layers.get(n)
+        if L:
+            for pts in L.closed + L.open:
+                xs.extend(p[0] for p in pts)
+                ys.extend(p[1] for p in pts)
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def dxf_unit_factor(insunits, choice, size):
+    """DXF biriminden cm'ye çarpan. choice: 'auto' | 'mm' | 'cm' | 'm'. -> (çarpan, etiket)"""
+    fixed = {"mm": 0.1, "cm": 1.0, "m": 100.0}
+    if choice in fixed:
+        return fixed[choice], choice
+    if insunits in DXF_UNIT_CM:
+        return DXF_UNIT_CM[insunits], DXF_UNIT_NAME[insunits] + " (dosyadan)"
+    # Dosyada birim yok: çizim boyutuna bakarak tahmin et
+    if size <= 300:
+        return 100.0, "m (tahmin)"
+    if size <= 6000:
+        return 1.0, "cm (tahmin)"
+    return 0.1, "mm (tahmin)"
+
+
+def chain_loops(pieces, tol):
+    """Açık parçaları uç uca ekleyip kapalı şekiller üretir.
+    -> (kapalı şekiller, kapatılamayan parça sayısı)"""
+    n = len(pieces)
+    if n == 0:
+        return [], 0
+    ends = []
+    for pc in pieces:
+        ends.append(pc[0])
+        ends.append(pc[-1])
+    parent = list(range(len(ends)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    grid = {}
+    for idx, (x, y) in enumerate(ends):          # tolerans içindeki uçları aynı düğümde birleştir
+        cx, cy = int(math.floor(x / tol)), int(math.floor(y / tol))
+        for gx in (cx - 1, cx, cx + 1):
+            for gy in (cy - 1, cy, cy + 1):
+                for j in grid.get((gx, gy), ()):
+                    if math.hypot(ends[j][0] - x, ends[j][1] - y) <= tol:
+                        ra, rb = find(idx), find(j)
+                        if ra != rb:
+                            parent[ra] = rb
+        grid.setdefault((cx, cy), []).append(idx)
+    node = [find(i) for i in range(len(ends))]
+
+    adj = {}
+    for k in range(n):
+        for nd in {node[2 * k], node[2 * k + 1]}:
+            adj.setdefault(nd, []).append(k)
+
+    used = [False] * n
+    in_loop = [False] * n
+    loops = []
+    for k0 in range(n):
+        if used[k0]:
+            continue
+        used[k0] = True
+        start, cur = node[2 * k0], node[2 * k0 + 1]
+        pts, chain, ok = list(pieces[k0]), [k0], True
+        while cur != start:
+            nxt = next((k for k in adj.get(cur, ()) if not used[k]), None)
+            if nxt is None:
+                ok = False
+                break
+            used[nxt] = True
+            chain.append(nxt)
+            seg = pieces[nxt]
+            if node[2 * nxt] == cur:
+                pts.extend(seg[1:])
+                cur = node[2 * nxt + 1]
+            else:
+                pts.extend(reversed(seg[:-1]))
+                cur = node[2 * nxt]
+        if ok:
+            pts.pop()                      # son nokta başlangıçla aynı düğüm
+            loops.append(pts)
+            for k in chain:
+                in_loop[k] = True
+        else:
+            for k in chain[1:]:            # başarısız zinciri geri al; parçalar başka döngüye girebilir
+                used[k] = False
+    return loops, n - sum(in_loop)
+
+
+def close_open_pieces(pieces, tol, close_ends=True, _extra=0, _n_orig=None):
+    """Açık parçaları (katmanlar üst üste olsa bile) birleştirip kapalı şekiller üretir.
+    - Uçlar tol (cm) içindeyse birbirine yapıştırılır.
+    - Bir ucun başka çizginin ORTASINA denk geldiği (T birleşimi) yerlerde çizgi bölünür.
+    - Kesişen çizgiler kesişim noktasından bölünür (köşede taşma sorunu biter).
+    - Çakışan/aynı çizgiler tek kenara indirilir.
+    Sonra düzlemsel graftan kapalı bölgeler (yüzler) çıkarılır.
+    -> (kapalı şekiller, kapatılamayan parça sayısı)"""
+    n = len(pieces)
+    if n == 0:
+        return [], 0
+    n_orig = n if _n_orig is None else _n_orig
+    tol = max(tol, 1e-6)
+    pcs = [[(float(x), float(y)) for x, y in pc] for pc in pieces]
+
+    # 1) uç noktaları tolerans içinde kümele (union-find) ve küme merkezine çek
+    ends = []
+    for k, pc in enumerate(pcs):
+        ends.append((k, 0))
+        ends.append((k, len(pc) - 1))
+    epos = [pcs[k][i] for k, i in ends]
+    parent = list(range(len(ends)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    grid = {}
+    for idx, (x, y) in enumerate(epos):
+        cx, cy = int(math.floor(x / tol)), int(math.floor(y / tol))
+        for gx in (cx - 1, cx, cx + 1):
+            for gy in (cy - 1, cy, cy + 1):
+                for j in grid.get((gx, gy), ()):
+                    if math.hypot(epos[j][0] - x, epos[j][1] - y) <= tol:
+                        ra, rb = find(idx), find(j)
+                        if ra != rb:
+                            parent[ra] = rb
+        grid.setdefault((cx, cy), []).append(idx)
+    groups = {}
+    for idx in range(len(ends)):
+        groups.setdefault(find(idx), []).append(idx)
+    for members in groups.values():
+        mx = sum(epos[i][0] for i in members) / len(members)
+        my = sum(epos[i][1] for i in members) / len(members)
+        for i in members:
+            k, vi = ends[i]
+            pcs[k][vi] = (mx, my)
+
+    # 2) parçaları doğru parçalara ayır
+    segs = []          # [a, b, parça_no, parça_içi_sıra]
+    nseg = [0] * n
+    for k, pc in enumerate(pcs):
+        for i in range(len(pc) - 1):
+            a, b = pc[i], pc[i + 1]
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-9:
+                segs.append([a, b, k, i])
+                nseg[k] = i + 1
+    if not segs:
+        return [], n_orig
+    cell = max(tol * 10.0, 50.0)
+    sgrid = {}
+    for si, (a, b, _, _) in enumerate(segs):
+        for gx in range(int(math.floor((min(a[0], b[0]) - tol) / cell)),
+                        int(math.floor((max(a[0], b[0]) + tol) / cell)) + 1):
+            for gy in range(int(math.floor((min(a[1], b[1]) - tol) / cell)),
+                            int(math.floor((max(a[1], b[1]) + tol) / cell)) + 1):
+                sgrid.setdefault((gx, gy), []).append(si)
+
+    splits = [[] for _ in segs]     # her doğru parçası üzerindeki ek düğümler
+    remap = {}                      # uç nokta -> yapışacağı nokta
+
+    # 3) T birleşimi: uç, başka bir çizginin ortasına (tolerans içinde) denk geliyorsa oraya yapıştır
+    for k, vi in {(k, vi) for (k, vi) in ends}:
+        E = pcs[k][vi]
+        own = 0 if vi == 0 else nseg[k] - 1
+        best = None
+        for si in sgrid.get((int(math.floor(E[0] / cell)), int(math.floor(E[1] / cell))), ()):
+            a, b, pk, pi = segs[si]
+            if a == E or b == E:
+                continue
+            if pk == k and abs(pi - own) <= 2:
+                continue            # kendi komşu parçalarına yapışma
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L2 = dx * dx + dy * dy
+            t = ((E[0] - a[0]) * dx + (E[1] - a[1]) * dy) / L2
+            tc = min(1.0, max(0.0, t))
+            P = (a[0] + tc * dx, a[1] + tc * dy)
+            d = math.hypot(E[0] - P[0], E[1] - P[1])
+            if d <= tol and (best is None or d < best[0]):
+                best = (d, si, tc, P)
+        if best:
+            _, si, tc, P = best
+            if tc <= 0.0:
+                P = segs[si][0]
+            elif tc >= 1.0:
+                P = segs[si][1]
+            else:
+                splits[si].append((tc, P))
+            remap[E] = P
+
+    # 4) kesişen çizgileri kesişim noktasından böl
+    seen = set()
+    for lst in sgrid.values():
+        for ii in range(len(lst)):
+            for jj in range(ii + 1, len(lst)):
+                i, j = lst[ii], lst[jj]
+                if (i, j) in seen:
+                    continue
+                seen.add((i, j))
+                a, b = segs[i][0], segs[i][1]
+                c, d = segs[j][0], segs[j][1]
+                if a in (c, d) or b in (c, d):
+                    continue
+                rx, ry = b[0] - a[0], b[1] - a[1]
+                sx, sy = d[0] - c[0], d[1] - c[1]
+                den = rx * sy - ry * sx
+                if abs(den) < 1e-12:
+                    continue        # paralel / çakışık
+                t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den
+                u = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / den
+                if 1e-9 < t < 1 - 1e-9 and 1e-9 < u < 1 - 1e-9:
+                    X = (a[0] + t * rx, a[1] + t * ry)
+                    splits[i].append((t, X))
+                    splits[j].append((u, X))
+
+    # 5) düğümler ve kenarlar (aynı kenar iki kez eklenirse tek sayılır)
+    nodes, coords = {}, []
+
+    def nid(p):
+        key = (round(p[0], 4), round(p[1], 4))
+        if key not in nodes:
+            nodes[key] = len(coords)
+            coords.append(p)
+        return nodes[key]
+
+    edges = {}                      # (düğüm, düğüm) -> parça numaraları
+    for si, (a, b, pk, _) in enumerate(segs):
+        chain = [remap.get(a, a)] + [p for _, p in sorted(splits[si], key=lambda s: s[0])] + [remap.get(b, b)]
+        for p, q in zip(chain, chain[1:]):
+            u, v = nid(p), nid(q)
+            if u != v:
+                edges.setdefault((min(u, v), max(u, v)), set()).add(pk)
+
+    adj = {}
+    for (u, v) in edges:
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+    # 5b) tolerans içinde kapanmayan TEK YOLLU (iki serbest uçlu) çizimleri uçlarından düz çizgiyle kapat
+    #     ör.  a-b-c / a-d / d-e-f  -> c-f eklenir ve dikdörtgen olur
+    if close_ends and not _extra:
+        closers, seen_n = [], set()
+        for s0 in adj:
+            if s0 in seen_n:
+                continue
+            comp, st = [], [s0]
+            seen_n.add(s0)
+            while st:
+                x = st.pop()
+                comp.append(x)
+                for y in adj[x]:
+                    if y not in seen_n:
+                        seen_n.add(y)
+                        st.append(y)
+            free = [x for x in comp if len(adj[x]) == 1]
+            if len(comp) < 3 or len(free) != 2 or any(len(adj[x]) > 2 for x in comp):
+                continue
+            path, prev, cur = [free[0]], None, free[0]
+            while True:
+                nxt = [y for y in adj[cur] if y != prev]
+                if not nxt:
+                    break
+                prev, cur = cur, nxt[0]
+                path.append(cur)
+            poly = [coords[x] for x in path]
+            a2 = abs(area2(poly))
+            per = sum(math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1])
+                      for i in range(len(poly)))
+            if a2 > 2.0 and per > 0 and a2 / per >= tol:     # düz/dejenere yolları kapatma
+                closers.append([coords[path[-1]], coords[path[0]]])
+        if closers:
+            return close_open_pieces(list(pieces) + closers, tol, close_ends, len(closers), n_orig)
+
+    stack = [u for u, s in adj.items() if len(s) < 2]        # boşta kalan (dangling) uçları buda
+    while stack:
+        u = stack.pop()
+        if u not in adj or len(adj[u]) >= 2:
+            continue
+        for v in adj.pop(u):
+            adj[v].discard(u)
+            edges.pop((min(u, v), max(u, v)), None)
+            stack.append(v)
+
+    # 6) yüzleri çıkar (her yarım kenar için saat yönünde bir sonraki kenar)
+    order = {}
+    for u, nb in adj.items():
+        order[u] = sorted(nb, key=lambda v: math.atan2(coords[v][1] - coords[u][1], coords[v][0] - coords[u][0]))
+    visited, faces, used_pieces = set(), [], set()
+    for u0 in adj:
+        for v0 in adj[u0]:
+            if (u0, v0) in visited:
+                continue
+            walk, u, v = [], u0, v0
+            while (u, v) not in visited:
+                visited.add((u, v))
+                walk.append(u)
+                lst = order[v]
+                u, v = v, lst[(lst.index(u) - 1) % len(lst)]
+            # aynı düğümden iki kez geçen yürüyüşü (köprü kenarlar) ayrı döngülere böl
+            loopstack, loops = [], []
+            for nd in walk:
+                if nd in loopstack:
+                    pos = loopstack.index(nd)
+                    loops.append(loopstack[pos:])
+                    del loopstack[pos + 1:]
+                else:
+                    loopstack.append(nd)
+            if len(loopstack) >= 3:
+                loops.append(loopstack)
+            for lp in loops:
+                poly = [coords[x] for x in lp]
+                a2 = area2(poly)
+                if a2 <= 2.0:                 # dış yüz (negatif) veya çok küçük
+                    continue
+                per = sum(math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1])
+                          for i in range(len(poly)))
+                if per > 0 and a2 / per < tol:    # ortalama genişlik < tol: iki yakın çizgi arası ince şerit
+                    continue
+                faces.append(poly)
+                for i in range(len(lp)):
+                    e = (min(lp[i - 1], lp[i]), max(lp[i - 1], lp[i]))
+                    used_pieces |= edges.get(e, set())
+    return faces, n_orig - len([k for k in used_pieces if k < n_orig])
+
+
+def _poly_sig(p):
+    a = area2(p)
+    c = centroid(p)
+    return (round(abs(a) / 2.0, 0), round(c[0], 0), round(c[1], 0))
+
+
+def dxf_collect(data, mapping, factor, tol_cm=1.0, to_origin=True, close_ends=True):
+    """mapping: DXF katman adı -> 'plan' | 'stair' | 'roof' | 'ground'.
+    -> (sonuç {hedef: [çokgen, ...]}, bilgi {'left','bad','chained','offset'})"""
+    out = {"plan": [], "stair": [], "roof": [], "ground": []}
+    info = {"left": 0, "bad": 0, "chained": {k: 0 for k in out}, "offset": (0.0, 0.0)}
+
+    def sc(pts):
+        return [(x * factor, y * factor) for x, y in pts]
+
+    for target in out:
+        closed, opens = [], []
+        for name, tg in mapping.items():
+            L = data.layers.get(name)
+            if L and tg == target:
+                closed += [sc(p) for p in L.closed]
+                opens += [sc(p) for p in L.open]
+        loops, left = close_open_pieces(opens, max(tol_cm, 1e-6), close_ends)
+        info["left"] += left
+        info["chained"][target] = len(loops)
+        sigs = set()
+        for poly in closed + loops:
+            p = clean(poly)
+            if len(p) >= 3 and abs(area2(p)) > 2.0:      # > 1 cm²
+                sg = _poly_sig(p)
+                if sg in sigs:                           # iki katmanda aynı şekil -> tek say
+                    continue
+                sigs.add(sg)
+                out[target].append(p)
+            else:
+                info["bad"] += 1
+    allpts = [q for polys in out.values() for p in polys for q in p]
+    if to_origin and allpts:
+        dx, dy = min(q[0] for q in allpts), min(q[1] for q in allpts)
+        for k in out:
+            out[k] = [[(x - dx, y - dy) for x, y in p] for p in out[k]]
+        info["offset"] = (dx, dy)
+    return out, info
+
+
+# =====================================================================
 #  ARAYÜZ
 # =====================================================================
 
@@ -520,6 +1142,7 @@ LAYER_INFO = {
     "plan": ("Kat Planı", "#1f6feb", "#a9c4ee"),
     "stair": ("Merdiven", "#1a9850", "#a9d9bb"),
     "roof": ("Çatı", "#d73027", "#efb5b0"),
+    "ground": ("Zemin", "#8a6d3b", "#d9c9a8"),
 }
 ROOF_KINDS = {"Beşik (iki eğimli)": "besik", "Kırma (piramit)": "piramit",
               "Tek eğimli": "tek", "Düz": "duz"}
@@ -532,6 +1155,8 @@ PARAM_FIELDS = [
     ("rise", "Basamak yüksekliği (cm)", "17"),
     ("tread", "Basamak genişliği/derinliği (cm)", "28"),
     ("stair_h", "Merdiven toplam yük. (cm, 0=otomatik)", "0"),
+    ("ground_t", "Zemin kalınlığı (cm, 0=düz yüzey)", "20"),
+    ("ground_pad", "Otomatik zemin payı (cm, 0=yok)", "300"),
 ]
 HELP = ("ÇİZİM: tıkla veya yaz + Enter\n"
         "  555        → fare yönünde 555 cm\n"
@@ -564,6 +1189,207 @@ def fmt(v):
     return ("%.2f" % v).rstrip("0").rstrip(".").replace(".", ",")
 
 
+class DxfImportDialog(tk.Toplevel):
+    """DXF katmanlarını bu programın katmanlarıyla eşleştirme penceresi.
+    Sonuç: self.result (iptalde None)."""
+    NONE = "— Yoksay —"
+    UNITS = {"Otomatik": "auto", "Milimetre (mm)": "mm", "Santimetre (cm)": "cm", "Metre (m)": "m"}
+
+    def __init__(self, app, data):
+        super().__init__(app.root)
+        self.app, self.data, self.result = app, data, None
+        self.title("DXF İçe Aktar — Katman Eşleştirme")
+        self.geometry("1020x640")
+        self.minsize(860, 560)
+        self.transient(app.root)
+        self.target_names = {k: v[0] for k, v in LAYER_INFO.items()}
+        self.key_of = {v: k for k, v in self.target_names.items()}
+        self.names = sorted(data.layers, key=lambda n: (suggest_target(n) is None, tr_norm(n)))
+        mem = app.dxf_memory
+        self.map = {n: (mem[n] if n in mem else suggest_target(n)) for n in self.names}
+        self.bbox = dxf_extent(data, self.names)
+
+        body = ttk.Frame(self, padding=8)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=3)
+        body.columnconfigure(1, weight=4)
+        body.rowconfigure(1, weight=1)
+        ttk.Label(body, wraplength=960, justify="left", text=(
+            "Dosyada %d katman bulundu. Bir ya da birkaç katmanı seçip aşağıdan hedef katmanı belirleyin; "
+            "sağdaki önizlemede seçili katman turuncu, eşlenenler hedef rengiyle görünür. "
+            "Adından tahmin edilen eşleşmeler hazır geldi, kontrol edin." % len(self.names))
+                  ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        # ---- sol: katman listesi ----
+        lf = ttk.Frame(body)
+        lf.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        lf.rowconfigure(0, weight=1)
+        lf.columnconfigure(0, weight=1)
+        cols = ("n", "closed", "open", "target")
+        self.tree = ttk.Treeview(lf, columns=cols, show="headings", selectmode="extended")
+        for c, t, w, a in (("n", "DXF katmanı", 190, "w"), ("closed", "Kapalı şekil", 80, "e"),
+                           ("open", "Çizgi / açık", 80, "e"), ("target", "Hedef katman", 110, "w")):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor=a)
+        sb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        for k, (_, strong, _) in LAYER_INFO.items():
+            self.tree.tag_configure(k, foreground=strong)
+        self.tree.tag_configure("none", foreground="#888888")
+        for i, n in enumerate(self.names):
+            self.tree.insert("", "end", iid=str(i), values=self.row_values(n), tags=(self.map[n] or "none",))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.refresh())
+
+        row = ttk.Frame(lf)
+        row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(row, text="Seçili katmanları şuraya ata:").pack(side="left")
+        self.assign_var = tk.StringVar(value=self.NONE)
+        cb = ttk.Combobox(row, textvariable=self.assign_var, state="readonly", width=16,
+                          values=[self.NONE] + list(self.target_names.values()))
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", self.assign)
+        ttk.Button(row, text="Tümünü seç", command=lambda: self.tree.selection_set(self.tree.get_children())
+                   ).pack(side="right")
+
+        # ---- sağ: önizleme + seçenekler ----
+        rf = ttk.Frame(body)
+        rf.grid(row=1, column=1, sticky="nsew")
+        rf.rowconfigure(0, weight=1)
+        rf.columnconfigure(0, weight=1)
+        self.pc = tk.Canvas(rf, bg="white", highlightthickness=1, highlightbackground="#bbb")
+        self.pc.grid(row=0, column=0, sticky="nsew")
+        self.pc.bind("<Configure>", lambda e: self.draw())
+
+        opt = ttk.LabelFrame(rf, text="Ayarlar", padding=6)
+        opt.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        ttk.Label(opt, text="Çizim birimi:").grid(row=0, column=0, sticky="w")
+        self.unit_var = tk.StringVar(value="Otomatik")
+        ucb = ttk.Combobox(opt, textvariable=self.unit_var, state="readonly", width=16,
+                           values=list(self.UNITS))
+        ucb.grid(row=0, column=1, sticky="w", padx=6)
+        ucb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        u = data.insunits
+        ttk.Label(opt, text="Dosyadaki birim bilgisi: " + (DXF_UNIT_NAME[u] if u in DXF_UNIT_NAME
+                                                          else "tanımsız")).grid(row=0, column=2, sticky="w", padx=8)
+        self.size_lbl = ttk.Label(opt, text="", foreground="#0b5394")
+        self.size_lbl.grid(row=1, column=0, columnspan=3, sticky="w", pady=2)
+        self.origin_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Çizimi (0;0) noktasına taşı (sol-alt köşe)", variable=self.origin_var
+                        ).grid(row=2, column=0, columnspan=3, sticky="w")
+        self.replace_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Hedef katmanlardaki mevcut çizimleri sil (yerine koy)", variable=self.replace_var
+                        ).grid(row=3, column=0, columnspan=3, sticky="w")
+        ttk.Label(opt, text="Çizgi uçlarını birleştirme toleransı (cm):").grid(row=4, column=0, columnspan=2,
+                                                                            sticky="w")
+        self.tol_var = tk.StringVar(value="1")
+        ttk.Entry(opt, textvariable=self.tol_var, width=6).grid(row=4, column=2, sticky="w", padx=6)
+        self.close_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Tek yollu açık çizimin iki serbest ucunu düz çizgiyle kapat (U → dikdörtgen)",
+                        variable=self.close_var).grid(row=5, column=0, columnspan=3, sticky="w")
+
+        # ---- alt: bilgi + düğmeler ----
+        foot = ttk.Frame(body)
+        foot.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        note = ""
+        if data.skipped:
+            note = "Desteklenmediği için atlanan: " + ", ".join("%s × %d" % kv for kv in data.skipped.items())
+        ttk.Label(foot, text=note, foreground="#a15c00", wraplength=620, justify="left").pack(side="left")
+        ttk.Button(foot, text="İptal", command=self.destroy).pack(side="right")
+        ttk.Button(foot, text="İçe Aktar", command=self.on_ok).pack(side="right", padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+
+        first = self.tree.get_children()
+        if first:
+            self.tree.selection_set(first[0])
+        self.refresh()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def row_values(self, name):
+        L = self.data.layers[name]
+        k = self.map[name]
+        return (name, len(L.closed), len(L.open), self.target_names[k] if k else self.NONE)
+
+    def assign(self, _=None):
+        key = self.key_of.get(self.assign_var.get())      # Yoksay -> None
+        for iid in self.tree.selection():
+            name = self.names[int(iid)]
+            self.map[name] = key
+            self.tree.item(iid, values=self.row_values(name), tags=(key or "none",))
+        self.refresh()
+
+    def current_factor(self):
+        mapped = [n for n, k in self.map.items() if k]
+        ext = dxf_extent(self.data, mapped)
+        size = max(ext[2] - ext[0], ext[3] - ext[1]) if ext else 0.0
+        return dxf_unit_factor(self.data.insunits, self.UNITS[self.unit_var.get()], size), ext
+
+    def refresh(self):
+        (f, label), ext = self.current_factor()
+        if ext is None:
+            self.size_lbl.config(text="Henüz bir katman eşlenmedi.")
+        else:
+            w, h = (ext[2] - ext[0]) * f / 100.0, (ext[3] - ext[1]) * f / 100.0
+            self.size_lbl.config(text="Eşlenen katmanların boyutu: %s m × %s m   (birim: %s)"
+                                      % (fmt(w), fmt(h), label))
+        self.draw()
+
+    def draw(self):
+        c = self.pc
+        c.delete("all")
+        W, H = c.winfo_width(), c.winfo_height()
+        if self.bbox is None or W < 30 or H < 30:
+            return
+        x0, y0, x1, y1 = self.bbox
+        m = 12
+        s = min((W - 2 * m) / max(x1 - x0, 1e-9), (H - 2 * m) / max(y1 - y0, 1e-9))
+
+        def T(p):
+            return (m + (p[0] - x0) * s, H - m - (p[1] - y0) * s)
+
+        sel = {self.names[int(i)] for i in self.tree.selection()}
+        order = ([n for n in self.names if not self.map[n] and n not in sel] +
+                 [n for n in self.names if self.map[n] and n not in sel] +
+                 [n for n in self.names if n in sel])
+        for n in order:
+            L = self.data.layers[n]
+            if n in sel:
+                col, w = "#ff8800", 2
+            elif self.map[n]:
+                col, w = LAYER_INFO[self.map[n]][1], 1
+            else:
+                col, w = "#c9c9c9", 1
+            for pts in L.closed:
+                c.create_polygon(*[v for p in pts for v in T(p)], outline=col, fill="", width=w)
+            for pts in L.open:
+                c.create_line(*[v for p in pts for v in T(p)], fill=col, width=w)
+
+    def on_ok(self):
+        mapped = {n: k for n, k in self.map.items() if k}
+        if not mapped:
+            messagebox.showwarning("Eşleştirme yok", "En az bir DXF katmanını bir hedef katmana eşleyin.",
+                                   parent=self)
+            return
+        if "plan" not in mapped.values() and not self.app.layers["plan"]:
+            if not messagebox.askyesno("Kat Planı yok", "Hiçbir katman 'Kat Planı'na eşlenmedi; 3B model için "
+                                       "kat planı gerekir.\nYine de devam edilsin mi?", parent=self):
+                return
+        try:
+            tol = max(num(self.tol_var.get()), 0.01)
+        except ValueError:
+            messagebox.showwarning("Tolerans", "Birleştirme toleransı bir sayı olmalı.", parent=self)
+            return
+        (factor, label), _ = self.current_factor()
+        self.result = {"mapping": mapped, "all": dict(self.map), "factor": factor, "unit": label,
+                       "tol": tol, "origin": self.origin_var.get(), "replace": self.replace_var.get(),
+                       "close": self.close_var.get()}
+        self.destroy()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -588,6 +1414,7 @@ class App:
         self.pv_mode = tk.StringVar(value="xray")
         self.pv_drag = None
         self.pv_job = None
+        self.dxf_memory = {}      # DXF katman adı -> hedef katman (son seçimler)
         self.build_ui()
 
     # ---------------- arayüz kurulumu ----------------
@@ -600,14 +1427,16 @@ class App:
         self.main = main
         side = ttk.Frame(main, padding=6)
         side.pack(side="right", fill="y")
+        bot = ttk.Frame(side)                     # alt düğmeler önce paketlenir -> pencere kısa olsa da kesilmez
+        bot.pack(side="bottom", fill="x")
         self.canvas = tk.Canvas(main, bg="white", highlightthickness=0, cursor="crosshair")
         self.canvas.pack(side="left", fill="both", expand=True)
 
         f = ttk.LabelFrame(side, text="Aktif katman", padding=4)
         f.pack(fill="x", pady=2)
-        for k, (name, col, _) in LAYER_INFO.items():
+        for i, (k, (name, col, _)) in enumerate(LAYER_INFO.items()):
             tk.Radiobutton(f, text=name, value=k, variable=self.active, fg=col,
-                           command=self.on_layer).pack(anchor="w")
+                           command=self.on_layer).grid(row=i // 2, column=i % 2, sticky="w", padx=6)
 
         f = ttk.LabelFrame(side, text="Çizim ayarları", padding=4)
         f.pack(fill="x", pady=2)
@@ -628,7 +1457,8 @@ class App:
         ttk.Button(row, text="Şekli Kapat", command=self.close_shape).pack(side="left", expand=True, fill="x")
         ttk.Button(row, text="Geri Al", command=self.undo).pack(side="left", expand=True, fill="x")
         ttk.Button(row, text="Katmanı Sil", command=self.clear_layer).pack(side="left", expand=True, fill="x")
-        ttk.Label(f, text=HELP, justify="left", font=("Consolas", 8)).pack(anchor="w")
+        ttk.Button(f, text="Komut yardımı…",
+                   command=lambda: messagebox.showinfo("Komut yardımı", HELP, parent=self.root)).pack(fill="x")
 
         f = ttk.LabelFrame(side, text="Bina parametreleri", padding=4)
         f.pack(fill="x", pady=2)
@@ -642,12 +1472,13 @@ class App:
         ttk.Checkbutton(f, text="Merdiven yönünü ters çevir", variable=self.flip).grid(
             row=n + 1, column=0, columnspan=2, sticky="w")
 
-        row = ttk.Frame(side)
+        ttk.Button(bot, text="DXF İçe Aktar…", command=self.import_dxf).pack(fill="x", pady=2)
+        row = ttk.Frame(bot)
         row.pack(fill="x", pady=2)
         ttk.Button(row, text="Çizimi Kaydet", command=self.save_project).pack(side="left", expand=True, fill="x")
         ttk.Button(row, text="Çizimi Aç", command=self.load_project).pack(side="left", expand=True, fill="x")
-        ttk.Button(side, text="3B Önizleme Aç / Kapat", command=self.toggle_preview).pack(fill="x", pady=2)
-        tk.Button(side, text="✔  TAMAMLA  →  3B MODEL", bg="#2e9e4f", fg="white",
+        ttk.Button(bot, text="3B Önizleme Aç / Kapat", command=self.toggle_preview).pack(fill="x", pady=2)
+        tk.Button(bot, text="✔  TAMAMLA  →  3B MODEL", bg="#2e9e4f", fg="white",
                   font=("Arial", 11, "bold"), pady=8, command=self.complete).pack(fill="x", pady=4)
 
         c = self.canvas
@@ -905,6 +1736,85 @@ class App:
         x, y = self.sp(self.mouse)
         c.create_rectangle(x - 5, y - 5, x + 5, y + 5, outline="#ff8800")
 
+    # ---------------- DXF içe aktarma ----------------
+    def fit_view(self):
+        pts = list(self.all_vertices())
+        if not pts:
+            return
+        W, H = max(self.canvas.winfo_width(), 200), max(self.canvas.winfo_height(), 200)
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        w, h = max(max(xs) - min(xs), 1.0), max(max(ys) - min(ys), 1.0)
+        self.scale = min(max(min((W - 120) / w, (H - 120) / h), 0.02), 60)
+        self.ox = (W - w * self.scale) / 2 - min(xs) * self.scale
+        self.oy = (H + h * self.scale) / 2 + min(ys) * self.scale
+        self.view_init = True
+        self.redraw()
+
+    def import_dxf(self):
+        path = filedialog.askopenfilename(title="DXF dosyası seç",
+                                          filetypes=[("AutoCAD DXF", "*.dxf"), ("Tüm dosyalar", "*.*")])
+        if not path:
+            return
+        try:
+            data = parse_dxf(path)
+        except Exception as ex:
+            messagebox.showerror("DXF okunamadı", str(ex))
+            return
+        if not data.layers:
+            extra = ""
+            if data.skipped:
+                extra = "\n\nAtlanan: " + ", ".join("%s × %d" % kv for kv in data.skipped.items())
+            messagebox.showwarning("Çizim bulunamadı",
+                                   "Dosyada okunabilen çizgi, polyline, daire veya yay yok." + extra)
+            return
+        dlg = DxfImportDialog(self, data)
+        self.root.wait_window(dlg)
+        res = dlg.result
+        if not res:
+            return
+        out, info = dxf_collect(data, res["mapping"], res["factor"], res["tol"], res["origin"], res.get("close", True))
+        targets = sorted(set(res["mapping"].values()), key=list(LAYER_INFO).index)
+        if not any(out[k] for k in targets):
+            msg = "Seçilen katmanlardan kapalı şekil üretilemedi; mevcut çizime dokunulmadı."
+            if info["left"]:
+                msg += ("\n\n%d çizgi/açık parça kapanmadı. Uçlar birbirine değmiyor olabilir; "
+                        "içe aktarma penceresinde birleştirme toleransını büyütmeyi deneyin." % info["left"])
+            messagebox.showwarning("Şekil yok", msg)
+            return
+        self.dxf_memory.update(res["all"])
+        for k in targets:
+            if res["replace"]:
+                self.layers[k] = []
+            self.layers[k].extend(out[k])
+        self.cur = []
+        if not self.pv_visible:
+            self.toggle_preview()          # 3B paneli aç (pencere genişler, çizim alanı daralır)
+        self.root.update()                 # yeni boyutlar otursun, sonra 2B görünümü sığdır
+        self.fit_view()
+        self.schedule_preview()
+
+        lines = ["%s içe aktarıldı." % os.path.basename(path), "Birim: %s → cm'ye çevrildi." % res["unit"]]
+        for k in targets:
+            extra = " (%d tanesi çizgilerden birleştirildi)" % info["chained"][k] if info["chained"][k] else ""
+            lines.append("• %s: %d şekil%s" % (LAYER_INFO[k][0], len(out[k]), extra))
+        if res["origin"]:
+            lines.append("Çizim (0;0) noktasına taşındı.")
+        allp = [q for k in targets for p in out[k] for q in p]
+        if allp:
+            size = max(max(q[0] for q in allp) - min(q[0] for q in allp),
+                       max(q[1] for q in allp) - min(q[1] for q in allp))
+            if size > 100000 or size < 100:
+                lines.append("UYARI: Çizim boyutu %s m çıktı. Birim yanlış olabilir; tekrar içe aktarıp "
+                             "'Çizim birimi'ni elle seçin." % fmt(size / 100))
+        if info["left"]:
+            lines.append("UYARI: %d çizgi/açık parça kapalı şekle birleştirilemedi, atlandı." % info["left"])
+        if info["bad"]:
+            lines.append("%d şekil geçersiz/çok küçük olduğu için atlandı." % info["bad"])
+        if data.skipped:
+            lines.append("Atlanan varlıklar: " + ", ".join("%s × %d" % kv for kv in data.skipped.items()))
+        self.say("DXF içe aktarıldı: " + os.path.basename(path))
+        messagebox.showinfo("DXF içe aktarma", "\n".join(lines))
+
     # ---------------- proje / çıktı ----------------
     def get_params(self):
         try:
@@ -917,7 +1827,7 @@ class App:
         for k in ("kat_h", "roof_h", "rise", "tread"):
             if P[k] <= 0:
                 raise ValueError("'%s' sıfırdan büyük olmalı." % dict((a, b) for a, b, _ in PARAM_FIELDS)[k])
-        for k in ("doseme", "basman", "stair_h"):
+        for k in ("doseme", "basman", "stair_h", "ground_t", "ground_pad"):
             if P[k] < 0:
                 raise ValueError("Negatif değer girilemez.")
         P["roof_kind"] = ROOF_KINDS[self.roof_kind.get()]
@@ -960,6 +1870,7 @@ class App:
             ttk.Radiobutton(hdr, text=text, value=v, variable=self.pv_mode,
                             command=self.draw_preview).pack(side="left", padx=4)
         ttk.Button(hdr, text="Sıfırla", command=self.reset_view).pack(side="left", padx=4)
+        ttk.Button(hdr, text="Kuş bakışı", command=self.bird_view).pack(side="left", padx=4)
         ttk.Button(hdr, text="Kapat", command=self.toggle_preview).pack(side="right")
         self.pvc = tk.Canvas(self.pv_frame, bg="#%02x%02x%02x" % PV_BG, width=520, highlightthickness=0,
                              cursor="fleur")
@@ -975,10 +1886,16 @@ class App:
         self.pv_yaw, self.pv_pitch, self.pv_zoom = 0.6, 0.5, 1.0
         self.draw_preview()
 
+    def bird_view(self):
+        """Tam tepeden (kuş bakışı) görünüm; plan yönü 2B çizimle aynı (x sağ, y yukarı)."""
+        self.pv_yaw, self.pv_pitch, self.pv_zoom = 0.0, math.pi / 2, 1.0
+        self.pv_mode.set("solid")
+        self.draw_preview()
+
     def pv_rotate(self, e):
         if self.pv_drag:
             self.pv_yaw -= (e.x - self.pv_drag[0]) * 0.01
-            self.pv_pitch = max(-1.5, min(1.5, self.pv_pitch + (e.y - self.pv_drag[1]) * 0.01))
+            self.pv_pitch = max(-math.pi / 2, min(math.pi / 2, self.pv_pitch + (e.y - self.pv_drag[1]) * 0.01))
             self.pv_drag = (e.x, e.y)
             self.draw_preview()
 
@@ -1013,7 +1930,7 @@ class App:
         try:
             if self.layers["plan"]:
                 mesh, _ = build_model(self.layers["plan"], self.layers["stair"], self.layers["roof"],
-                                      self.get_params())
+                                      self.get_params(), self.layers["ground"])
                 self.pv = prepare_preview(mesh)
         except Exception:
             pass  # yazım sırasında geçersiz parametre olabilir; eski görüntü kalmasın
@@ -1053,7 +1970,8 @@ class App:
             messagebox.showwarning("Eksik çizim", "Önce 'Kat Planı' katmanında en az bir kapalı şekil çiz.")
             return
         try:
-            mesh, notes = build_model(self.layers["plan"], self.layers["stair"], self.layers["roof"], P)
+            mesh, notes = build_model(self.layers["plan"], self.layers["stair"], self.layers["roof"], P,
+                                      self.layers["ground"])
         except Exception as ex:
             messagebox.showerror("Hata", "Model üretilemedi:\n%s" % ex)
             return
