@@ -40,12 +40,12 @@ Herhangi bir sanal ortam veya kütüphane kurmanıza gerek yoktur.
 
 1. Depoyu bilgisayarınıza indirin veya klonlayın:
    ```bash
-   git clone https://github.com
-   cd REPO_ADIN
+   git clone https://github.com/goktugkurkcu58/python_ile_3d_modelleme.git
+   cd python_ile_3d_modelleme
    ```
 2. Uygulamayı başlatın:
    ```bash
-   python testv2.py
+   python Prototip.py
    ```
 *(Not: Linux dağıtımlarında `tkinter` yüklü değilse `sudo apt install python3-tk` komutuyla kurabilirsiniz.)*
 
